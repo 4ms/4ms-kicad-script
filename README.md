@@ -19,6 +19,8 @@
 
   * `XY-pos-file-convert`: A simple python script to convert Kicad's XY position file format to the one JLCPCB expects.
 
+  * `silk-cleanup`: "Silk Cleanup", a PCBnew (KiCad 10) plugin + command-line script. Offers a checklist to hide Values/other fields so only refs show on silk, then places every silkscreen reference next to its own part, off pads and other refs (and preferably not under other parts); can also move only the refs that overlap something. A clean-up aid: run it, then finish by hand. See `silk-cleanup/README.md`.
+
 #### Deprecated Utilities ####
 
   * picknplace_assistant: Creates PDF files of front and back of PCB, showing the placement of each component. No longer being supported, as we've switched to using [Interactive HTML Bom](https://github.com/openscopeproject/InteractiveHtmlBom).

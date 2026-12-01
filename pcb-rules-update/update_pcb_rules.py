@@ -7,7 +7,9 @@ Reads:  ~/kicad/pcb-rules/4ms-rules.toml  (single source of truth)
 Updates:
   *.kicad_dru  — overwrites (or creates) with generated DRC constraints
   *.kicad_pro  — merges rules, track_widths, via_dimensions into board
-                  design_settings (all other keys are preserved)
+                  design_settings, and sets the Default netclass routing
+                  values (clearance, track_width, via_diameter, via_drill)
+                  in net_settings (all other keys are preserved)
 
 Usage:
   python3 update_pcb_rules.py <kicad-project-directory>
@@ -38,7 +40,7 @@ def build_dru(cfg: dict) -> str:
         ")",
         "",
         f'(rule "4ms_min_clearance"',
-        f'\t(constraint clearance (min {cfg["constraints"]["min_clearance"]}mm))',
+        f'\t(constraint clearance (min {cfg["constraints"]["preferred_clearance"]}mm))',
         ")",
         "",
         f'(rule "4ms_min_via"',
@@ -68,6 +70,12 @@ def build_board_settings(cfg: dict) -> dict:
         "via_dimensions": [{"diameter": 0.0, "drill": 0.0}] + [
             {"diameter": d, "drill": dr} for d, dr in v["presets"]
         ],
+        "netclass": {
+            "clearance":    c["preferred_clearance"],
+            "track_width":  t["min"],
+            "via_diameter": v["min_diameter"],
+            "via_drill":    v["min_drill"],
+        },
     }
 
 
@@ -90,6 +98,12 @@ def update_pro(pro_file: Path, settings: dict) -> None:
     ds.setdefault("rules", {}).update(settings["rules"])
     ds["track_widths"] = settings["track_widths"]
     ds["via_dimensions"] = settings["via_dimensions"]
+    classes = pro.setdefault("net_settings", {}).setdefault("classes", [])
+    default_cls = next((c for c in classes if c.get("name") == "Default"), None)
+    if default_cls is None:
+        default_cls = {"name": "Default"}
+        classes.append(default_cls)
+    default_cls.update(settings["netclass"])
     with open(pro_file, "w") as f:
         json.dump(pro, f, indent=2)
         f.write("\n")
