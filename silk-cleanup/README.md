@@ -43,8 +43,25 @@ The CLI only rewrites the footprint `(property ...)` blocks it changed (a plain 
 drops `ki_fp_filters` fields); `--full-save` does a normal pcbnew save.
 
 ## How it decides
-- Candidates: above / below / left / right of the courtyard; centered, end-aligned or past the
-  corner; gaps 0.1–3.0 mm; horizontal and vertical; own-outline center as a last resort.
+- Candidates: above / below / left / right of the part itself (Fab outline + pads, not the
+  courtyard, so a ref can sit in its own courtyard margin); centered, end-aligned or past the
+  corner; gaps 0.05–3.0 mm, closer is cheaper; horizontal and vertical; own-outline center as a
+  last resort.
+- Orientation: along the part's long axis (a 0805 drawn vertically gets a vertical ref);
+  squarish parts prefer horizontal.
+- Touching its own part's silk outline is a small cost, not a collision (other parts' silk still is).
+- Text: `--size` for all refs, `--large-size` for panel parts (footprints with a Panel Type/Name
+  field). The stroke is set to 0.15 mm, but KiCad draws at most 25% of the height, so text under
+  0.6 mm can't reach 0.15 (the report says so). A stroke typed above that cap is fixed.
+- `--only-fix` also moves refs still at the footprint default (1.2 mm, left/bottom justified,
+  e.g. after a footprint swap or reset) and refs whose stroke KiCad would cap.
+- `--drc` (CLI) runs kicad-cli DRC on the result and lists silk/text counts and any ref on a pad.
+
+Tuned 2026-12-01 from Zach's hand cleanup of DivKid MBXF p1 (~/DIIRT-4MS/divkid/silk-snapshots/):
+hand = median 0.12 mm from the part, 3 of 4 refs along the part, 0.5 mm refs (0.7 for panel
+parts). At those sizes the script now gets 0 refs on pads (hand: 1), 17 ref/silk touches
+(hand: 22), 181 of 249 along the part (hand: 189). At the board minimum (0.64 mm) the dense
+codec area has no clean spot for about 11 refs.
 - Clean spot = not touching a pad/mask opening (0.15 mm), other silk (0.10), another ref (0.15),
   or the board edge (0.30).
 - Silk over copper (tracks, pours) and vias is fine. Never ON a part's pads.

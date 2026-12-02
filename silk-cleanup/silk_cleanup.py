@@ -45,7 +45,7 @@ PAD_CLEAR = 0.15     # text to pad / mask opening / hole
 SILK_CLEAR = 0.10    # text to other silkscreen lines and text
 TEXT_CLEAR = 0.15    # text to another ref
 EDGE_CLEAR = 0.30    # text to board edge
-GAPS = (0.10, 0.25, 0.45, 0.70, 1.00, 1.40, 1.90, 2.40, 3.00)   # gap from own courtyard
+GAPS = (0.05, 0.15, 0.25, 0.40, 0.60, 0.80, 1.00, 1.40, 2.00, 3.00)   # gap from own part (Fab body + pads)
 SLIDES = (0.0, -0.5, 0.5, -1.0, 1.0)  # along the side: 0 = centered, +-0.5 = aligned to an end, +-1 = past the corner
 PASSES = 6            # final clean-up passes
 CANDS_KEPT = 120      # best spots kept per ref for the search
@@ -53,11 +53,17 @@ SA_ITERS_PER_REF = 1500
 SA_SEEDS = 4          # independent searches; the lowest-cost layout wins (same result every run)
 SA_T_START, SA_T_END = 1000.0, 0.05   # hot enough to trade one hard collision for another
 
-W_GAP = 3.0           # per mm of gap from own courtyard
+W_GAP = 6.0           # per mm of gap from own part (hand cleanup 2026-12-01: median 0.12 mm, 90% under 0.7 mm)
 W_SIDE = {"top": 0.0, "bottom": 0.25, "left": 0.5, "right": 0.5}
 W_SLIDE = 0.6         # per unit of slide
-W_VERTICAL = 1.2      # text at 90 degrees
-W_INSIDE_OWN = 6.0    # times fraction of text inside own courtyard
+W_VERTICAL = 1.2      # vertical text on a squarish part (no long axis)
+W_ACROSS = 1.5        # text across the part's long axis (hand cleanup: 3 of 4 refs run along the part)
+LONG_AXIS = 1.2       # a part is "long" if one side is this many times the other
+W_INSIDE_OWN = 6.0    # times fraction of text over its own part's body (Fab outline + pads)
+W_OWN_SILK = 4.0      # touching its own part's silk outline (hand cleanup accepts this when crowded)
+STROKE = 0.15         # silk stroke to aim for (4ms rules: 0.15 mm min line); KiCad caps the stroke at
+STROKE_MAX = 0.25     # this fraction of the text height, so under 0.6 mm text the stroke is < 0.15
+DEFAULT_REF_H = 1.2065  # 4ms footprints' default ref height: a ref still at it (and not centered) was never tidied
 UNDER_LEVELS = {      # text over another part's BODY (Fab outline, e.g. between an op-amp's pin rows), x HARD.
     "avoid": 4.0,     #   as bad as covering a pad
     "prefer-not": 1.5,  # default: worse than clipping a silk line, better than covering a pad
@@ -157,11 +163,12 @@ def pt_in_poly(px, py, pts):
 # ---------------------------------------------------------------- obstacles
 class Obs:
     """kind: pad | silk | text | edge | via.  geom: ('rect', r) | ('seg', ax, ay, bx, by, radius) | ('poly', pts)."""
-    __slots__ = ("kind", "geom", "bbox")
+    __slots__ = ("kind", "geom", "bbox", "owner")
 
-    def __init__(self, kind, geom):
+    def __init__(self, kind, geom, owner=None):
         self.kind = kind
         self.geom = geom
+        self.owner = owner   # footprint the silk belongs to (None = board-level)
         g = geom
         if g[0] == "rect":
             self.bbox = g[1]
@@ -316,12 +323,12 @@ def pad_obstacle(pad, layer):
 
 # ---------------------------------------------------------------- the placer
 class RefItem:
-    __slots__ = ("fp", "text", "side", "body", "has_crtyd", "dims", "rect", "orig", "cands", "status", "cost", "angle", "label", "size0", "ci", "stay")
+    __slots__ = ("fp", "text", "side", "body", "has_crtyd", "dims", "rect", "orig", "cands", "status", "cost", "angle", "label", "size0", "ci", "stay", "tight", "big")
 
 
 class SilkCleanup:
     def __init__(self, board, refs=None, side=None, keep_angle=False, size=None, min_size=None,
-                 under="prefer-not", only_fix=False, log=print):
+                 under="prefer-not", only_fix=False, log=print, large_size=None):
         """size: set every moved ref to this text height (mm). min_size: a ref that has no clean spot
         may shrink in 0.05 mm steps down to this height (mm). Thickness is kept."""
         self.b = board
@@ -329,6 +336,12 @@ class SilkCleanup:
         self.only_fix = only_fix   # True: leave refs that are already clean where they are
         self.size = size
         self.min_size = min_size
+        self.large_size = large_size   # text height for panel parts (footprints with a Panel Type/Name field)
+        try:
+            self.board_min_thick = mm(board.GetDesignSettings().m_MinSilkTextThickness)
+        except Exception:
+            self.board_min_thick = 0.0
+        self.notes = []
         try:  # never go under the board's own DRC minimum text height
             self.board_min = mm(board.GetDesignSettings().m_MinSilkTextHeight)
         except Exception:
@@ -336,7 +349,10 @@ class SilkCleanup:
         if self.min_size is not None and self.min_size < self.board_min:
             self.min_size = round(self.board_min + 0.0005, 3)
         if self.size is not None and self.size < self.board_min:
+            self.notes.append("text height %.2f is under the board's min %.2f (Board Setup): using %.2f" % (self.size, self.board_min, self.board_min))
             self.size = round(self.board_min + 0.0005, 3)
+        if self.large_size is not None and self.large_size < self.board_min:
+            self.large_size = round(self.board_min + 0.0005, 3)
         self.log = log
         self.keep_angle = keep_angle
         self.only_refs = set(refs) if refs else None
@@ -429,9 +445,10 @@ class SilkCleanup:
                     continue
                 if isinstance(g, pcbnew.PCB_SHAPE):
                     for o in shape_obstacles(g):
+                        o.owner = fp
                         add_static(s, o)
                 elif (not hasattr(g, "IsVisible")) or g.IsVisible():
-                    add_static(s, Obs("silk", ("rect", text_rect(g))))
+                    add_static(s, Obs("silk", ("rect", text_rect(g)), fp))
             # fields other than the ref (value, user fields) visible on silk
             ref = fp.Reference()
             for f in _fields(fp):
@@ -467,6 +484,9 @@ class SilkCleanup:
             if movable:
                 it = RefItem()
                 it.fp, it.text, it.side, it.body, it.has_crtyd = fp, ref, rs, body, has_crtyd
+                it.tight = self._tight_rect(fp, fside) or body
+                names = {f.GetName() for f in _fields(fp)}
+                it.big = bool(names & {"Panel Type", "Panel Name"})
                 it.orig = (ref.GetPosition(), ref.GetTextAngle(), ref.GetHorizJustify(), ref.GetVertJustify())
                 it.rect, it.status, it.cost, it.stay = None, "", 0.0, None
                 self.items.append(it)
@@ -476,6 +496,15 @@ class SilkCleanup:
             if has_crtyd:
                 self.bodies[fside].append((body, idx, fp, self._fab_rect(fp, fside) or body))
                 self.body_grid[fside].add(len(self.bodies[fside]) - 1, body)
+
+    @classmethod
+    def _tight_rect(cls, fp, side):
+        """The part itself: Fab outline + pads (the courtyard adds a margin a hand-placed ref often sits in)."""
+        r = cls._fab_rect(fp, side)
+        for pad in fp.Pads():
+            b = _bbox_rect(pad)
+            r = b if r is None else (min(r[0], b[0]), min(r[1], b[1]), max(r[2], b[2]), max(r[3], b[3]))
+        return r
 
     @staticmethod
     def _fab_rect(fp, side):
@@ -506,7 +535,7 @@ class SilkCleanup:
             it.dims = {}
             angles = (it.orig[1].AsDegrees() % 180.0,) if self.keep_angle else (0.0, 90.0)
             h0, w0 = mm(t.GetTextHeight()), mm(t.GetTextWidth())
-            it.size0 = self.size or h0
+            it.size0 = (self.large_size if (it.big and self.large_size) else None) or self.size or h0
             sizes = [it.size0]
             if self.min_size and self.min_size < it.size0:
                 k = 1
@@ -528,13 +557,21 @@ class SilkCleanup:
     # -------------------------------------------------- candidates
     def candidates(self, it):
         """Return [(static_cost, rect, angle, label)] sorted by static cost."""
-        bx0, by0, bx1, by1 = it.body
+        bx0, by0, bx1, by1 = it.tight
         bw, bh = bx1 - bx0, by1 - by0
+        long_h = bw >= LONG_AXIS * bh
+        long_v = bh >= LONG_AXIS * bw
         cx, cy = (bx0 + bx1) / 2, (by0 + by1) / 2
         out = []
         for key, (w, h, _o, _w, _h) in it.dims.items():
             a, sz = key
-            vert = W_VERTICAL if (a % 180) > 45 and not self.keep_angle else 0.0
+            is_v = (a % 180) > 45
+            if self.keep_angle:
+                vert = 0.0
+            elif long_h or long_v:   # along the part's long axis, like the hand cleanup
+                vert = W_ACROSS if (is_v != long_v) else 0.0
+            else:
+                vert = W_VERTICAL if is_v else 0.0
             vert += W_SHRINK * round((it.size0 - sz) / SHRINK_STEP, 3)
             for g in GAPS:
                 for sl in SLIDES:
@@ -546,7 +583,7 @@ class SilkCleanup:
                             y = cy + sl * (bh / 2 + h / 2) if abs(sl) == 1.0 else cy + sl * max(bh - h, 0.0)
                             x = bx0 - g - w / 2 if side == "left" else bx1 + g + w / 2
                         r = (x - w / 2, y - h / 2, x + w / 2, y + h / 2)
-                        cost = W_GAP * rect_gap(r, it.body) + W_SIDE[side] + W_SLIDE * abs(sl) + vert
+                        cost = W_GAP * rect_gap(r, it.tight) + W_SIDE[side] + W_SLIDE * abs(sl) + vert
                         out.append((cost, r, key, side))
             # inside own body (fallback, centered)
             r = (cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2)
@@ -555,7 +592,7 @@ class SilkCleanup:
             stay = getattr(it, "stay", None)
             if stay and abs(a - stay[2]) < 0.5 and abs(sz - stay[3]) < 0.001:
                 r = (stay[0] - w / 2, stay[1] - h / 2, stay[0] + w / 2, stay[1] + h / 2)
-                out.append((W_GAP * rect_gap(r, it.body) + vert - MOVE_COST, r, key, "stay"))
+                out.append((W_GAP * rect_gap(r, it.tight) + vert - MOVE_COST, r, key, "stay"))
         # dedupe (slides collapse to the same spot on small parts)
         seen, uniq = set(), []
         for c in sorted(out, key=lambda c: c[0]):
@@ -569,7 +606,8 @@ class SilkCleanup:
     # Weighted collisions, used when a ref has no clean spot. Worst: ON a pad, ON another ref,
     # under another part's body (see UNDER_LEVELS). Clipping a silk line is the cheapest way out;
     # only being near a pad (inside PAD_CLEAR) is cheaper still.
-    HARD_WEIGHT = {"ref": 8.0, "pad": 4.0, "pad_near": 0.5, "edge": 2.0, "silk": 1.0, "text": 1.0}
+    HARD_WEIGHT = {"ref": 8.0, "pad": 4.0, "pad_near": 0.5, "edge": 2.0, "silk": 1.0, "text": 1.0,
+                   "own_silk": W_OWN_SILK / HARD}   # own outline: a small soft cost, not a collision
 
     def hard_hits(self, it, r, me, stop_at_one):
         """Weighted collisions. Static obstacles count once per KIND hit (a ref crossing a part
@@ -588,21 +626,25 @@ class SilkCleanup:
             clear = {"pad": PAD_CLEAR, "silk": SILK_CLEAR, "text": TEXT_CLEAR, "edge": EDGE_CLEAR}.get(o.kind, 0.0)
             if o.kind == "pad" and "pad" in kinds:
                 continue
+            if o.kind == "silk" and o.owner is not None and o.owner is it.fp:
+                if o.hits(r, 0.0):
+                    kinds.add("own_silk")
+                continue
             if o.hits(r, clear):
                 kinds.add("pad" if o.kind == "pad" and o.hits(r, 0.0) else ("pad_near" if o.kind == "pad" else o.kind))
                 if stop_at_one:
                     break
         if "pad" in kinds:
             kinds.discard("pad_near")
+        self.last_kinds = kinds
         return n + sum(self.HARD_WEIGHT.get(k, 1.0) for k in kinds)
 
     def soft_cost(self, it, r, me):
         s = it.side
         cost = 0.0
         area = (r[2] - r[0]) * (r[3] - r[1])
-        if it.has_crtyd:
-            cost += W_INSIDE_OWN * rect_overlap_area(r, it.body) / area
-        d_own = rect_gap(r, it.body)
+        cost += W_INSIDE_OWN * rect_overlap_area(r, it.tight) / area
+        d_own = rect_gap(r, it.tight)
         d_other = 1e9
         for k in self.body_grid[s].query(r, d_own + 0.6):
             body, idx, fp, fab = self.bodies[s][k]
@@ -613,8 +655,7 @@ class SilkCleanup:
                 continue
             if rect_overlap_area(r, body) > 0.01:
                 cost += W_OTHER_BODY
-                continue
-            d_other = min(d_other, rect_gap(r, body))
+            d_other = min(d_other, rect_gap(r, fab))
         if d_other < d_own + 0.15:
             cost += W_AMBIG_FLAT + W_AMBIG * (d_own + 0.15 - d_other)
         for k in (self.via_grid[s].query(r, 0.0) if W_VIA else ()):
@@ -722,7 +763,7 @@ class SilkCleanup:
             self.texts[it.side].add(i, it.rect)
         keep, still = [], []
         for i, it in enumerate(self.items):
-            if self.touching(it, it.rect, i) or self.under_parts(it, it.rect):
+            if self.touching(it, it.rect, i) or self.under_parts(it, it.rect) or self.untidy(it):
                 r = it.rect
                 # its current spot stays a candidate, so a moved ref never ends up worse off
                 it.stay = ((r[0] + r[2]) / 2, (r[1] + r[3]) / 2,
@@ -738,12 +779,23 @@ class SilkCleanup:
         self.texts = {"F": Grid(), "B": Grid()}
         self.frozen = len(still)
 
+    def untidy(self, it):
+        """Still the footprint's default ref (1.2 mm, left/bottom justified, e.g. after a footprint swap
+        or a reset), or a stroke KiCad will cap: treat as needing a move/fix."""
+        t = it.text
+        h = mm(t.GetTextHeight())
+        default = abs(h - DEFAULT_REF_H) < 0.01 and (t.GetHorizJustify() != pcbnew.GR_TEXT_H_ALIGN_CENTER
+                                                     or t.GetVertJustify() != pcbnew.GR_TEXT_V_ALIGN_CENTER)
+        return default or mm(t.GetTextThickness()) > STROKE_MAX * h + 1e-6
+
     def touching(self, it, r, me):
         """True if the text really overlaps a pad, silk, another ref, or crosses the board edge."""
         if self.edge_polys and not any(pt_in_poly((r[0] + r[2]) / 2, (r[1] + r[3]) / 2, p) for p in self.edge_polys):
             return True
         for k in self.static[it.side].query(r, 0.01):
             o = self.static_obs[it.side][k]
+            if o.kind == "silk" and o.owner is not None and o.owner is it.fp:
+                continue   # touching its own outline is accepted
             if o.kind in ("pad", "silk", "text", "edge") and o.hits(r, 0.0):
                 return True
         for k in self.texts[it.side].query(r, 0.01):
@@ -794,11 +846,15 @@ class SilkCleanup:
             cx, cy = (it.rect[0] + it.rect[2]) / 2, (it.rect[1] + it.rect[3]) / 2
             t = it.text
             t.SetTextSize(pcbnew.VECTOR2I(tw, th))
+            t.SetTextThickness(iu(self.stroke_for(mm(th), mm(t.GetTextThickness()))))
             t.SetTextAngle(pcbnew.EDA_ANGLE(it.angle[0], pcbnew.DEGREES_T))
             t.SetPosition(pcbnew.VECTOR2I(iu(cx - off[0]), iu(cy - off[1])))
         # status from the final layout (a late fallback can land on a ref placed earlier)
         for i, it in enumerate(self.items):
-            if self.hard_hits(it, it.rect, i, stop_at_one=False):
+            hh = self.hard_hits(it, it.rect, i, stop_at_one=False)
+            if "own_silk" in getattr(self, "last_kinds", ()):   # touching its own outline is fine
+                hh -= self.HARD_WEIGHT["own_silk"]
+            if hh > 1e-9:
                 it.status = "COLLIDES"
             elif self.under_parts(it, it.rect):
                 it.status = "under another part"
@@ -807,12 +863,27 @@ class SilkCleanup:
             else:
                 it.status = "ok"
 
+    def stroke_for(self, h, cur):
+        """Stroke for text of height h: at least STROKE (and the board's min), at most what KiCad
+        draws (STROKE_MAX x height). A typed stroke above that cap (e.g. 1 mm on 0.5 mm text) is fixed."""
+        want = max(STROKE, self.board_min_thick, min(cur, STROKE_MAX * h))
+        cap = STROKE_MAX * h
+        if want > cap + 1e-9:
+            self.short_stroke = getattr(self, "short_stroke", 0) + 1
+            return round(cap, 4)
+        return round(want, 4)
+
     def report(self):
         bad = [it for it in self.items if it.status != "ok"]
         shrunk = [it for it in self.items if abs(it.angle[1] - it.size0) > 1e-6]
         lines = ["silk_cleanup: %d refs placed, %d clean, %d need a look, %d shrunk" % (len(self.items), len(self.items) - len(bad), len(bad), len(shrunk))]
         if self.only_fix:
             lines.append("  (%d refs were already clean and stayed where they were)" % self.frozen)
+        for n in self.notes:
+            lines.append("  note: " + n)
+        if getattr(self, "short_stroke", 0):
+            lines.append("  note: %d refs are too small for a %.2f mm stroke (KiCad caps it at %d%% of the height): use >= %.2f mm text"
+                         % (self.short_stroke, STROKE, round(STROKE_MAX * 100), STROKE / STROKE_MAX))
         for it in sorted(bad, key=lambda x: (x.status, x.fp.GetReference())):
             lines.append("  %-8s %s  (%s side, at %.2f, %.2f)" % (it.fp.GetReference(), it.status, it.side,
                                                                  (it.rect[0] + it.rect[2]) / 2, (it.rect[1] + it.rect[3]) / 2))
@@ -950,6 +1021,8 @@ def main(argv=None):
     ap.add_argument("--refs", help="comma-separated refs to move (others stay put)")
     ap.add_argument("--keep-angle", action="store_true", help="keep each ref's current 0/90 orientation")
     ap.add_argument("--size", type=float, help="set every moved ref to this text height, mm")
+    ap.add_argument("--large-size", type=float, help="text height for panel parts (footprints with a Panel Type/Name field: jacks, pots, sliders, buttons), mm")
+    ap.add_argument("--drc", action="store_true", help="after saving, run kicad-cli DRC on the output and print the silk/text counts")
     ap.add_argument("--min-size", type=float, help="let crowded refs shrink down to this height, mm (never under the board's min text height)")
     ap.add_argument("--full-save", action="store_true", help="plain pcbnew save of the whole board (default: only changed field blocks)")
     ap.add_argument("--under", choices=sorted(UNDER_LEVELS), default="prefer-not",
@@ -980,7 +1053,7 @@ def main(argv=None):
     t0 = time.time()
     placer = SilkCleanup(board, refs=a.refs.split(",") if a.refs else None, side=a.side, keep_angle=a.keep_angle,
                             size=a.size, min_size=a.min_size, under=a.under,
-                            only_fix=a.only_fix)
+                            only_fix=a.only_fix, large_size=a.large_size)
     lines, _ = placer.run()
     print("\n".join(lines))
     print("  (%.1f s)" % (time.time() - t0))
@@ -1004,6 +1077,43 @@ def main(argv=None):
         print("changed %d field blocks%s" % (n, (" (%d fields pcbnew drops on save, e.g. ki_fp_filters, kept as they were)"
                                                   % len(missing)) if missing else ""))
     print("saved:", os.path.abspath(out))
+    if a.drc:
+        print("\n".join(drc_silk_summary(out)))
+
+
+def drc_silk_summary(path):
+    """kicad-cli DRC on a temp copy (with the project's rules): silk/text counts, refs split out.
+    Dan's suggestion 2026-11-30: check the result with the real DRC, not only the script's own model."""
+    import json, os, shutil, subprocess, tempfile
+    from collections import Counter
+    tmp = tempfile.mkdtemp()
+    stem = os.path.splitext(os.path.basename(path))[0]
+    d = os.path.dirname(os.path.abspath(path))
+    shutil.copy(path, os.path.join(tmp, "b.kicad_pcb"))
+    pros = [f for f in os.listdir(d) if f.endswith((".kicad_pro", ".kicad_dru"))]
+    for ext in (".kicad_pro", ".kicad_dru"):
+        src = next((os.path.join(d, f) for f in pros if f == stem + ext), None) or next((os.path.join(d, f) for f in pros if f.endswith(ext)), None)
+        if src:
+            shutil.copy(src, os.path.join(tmp, "b" + ext))
+    rpt = os.path.join(tmp, "drc.json")
+    subprocess.run(["kicad-cli", "pcb", "drc", "--format", "json", "--severity-all", "-o", rpt, os.path.join(tmp, "b.kicad_pcb")], capture_output=True)
+    if not os.path.exists(rpt):
+        return ["drc: kicad-cli failed"]
+    c = Counter()
+    refs_on_pads = []
+    for v in json.load(open(rpt))["violations"]:
+        t = v["type"]
+        if not (t.startswith("silk") or t.startswith("text")):
+            continue
+        descs = [i["description"] for i in v["items"]]
+        refy = any("Reference field" in x for x in descs)
+        c["%s (%s)" % (t, "refs" if refy else "outlines/art")] += 1
+        if refy and t == "silk_over_copper":
+            refs_on_pads.append(" | ".join(descs))
+    shutil.rmtree(tmp, ignore_errors=True)
+    out = ["DRC (kicad-cli) silk/text: " + (", ".join("%s %d" % kv for kv in sorted(c.items())) or "none")]
+    out += ["  ref on copper/pad: " + x for x in refs_on_pads]
+    return out
 
 
 if __name__ == "__main__":

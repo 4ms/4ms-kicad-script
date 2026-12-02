@@ -26,6 +26,7 @@ class _Options:
         self.side = None
         self.size = 0.65
         self.min_size = 0.6
+        self.large_size = None   # panel parts (jacks, pots, sliders, buttons); blank = same as the others
         self.keep_angle = False
         self.under = "prefer-not"
         self.only_fix = False
@@ -83,13 +84,16 @@ def _ask(parent, n_selected):
                         choices=[c[1] for c in UNDER_CHOICES], majorDimension=3)
     under.SetSelection([c[0] for c in UNDER_CHOICES].index(_last.under))
     s.Add(under, 0, wx.ALL | wx.EXPAND, 8)
-    g = wx.FlexGridSizer(2, 2, 6, 8)
+    g = wx.FlexGridSizer(3, 2, 6, 8)
     size = wx.TextCtrl(dlg, value="" if _last.size is None else str(_last.size))
     mins = wx.TextCtrl(dlg, value="" if _last.min_size is None else str(_last.min_size))
     g.Add(wx.StaticText(dlg, label="Text height, mm (blank = keep each ref's size)"), 0, wx.ALIGN_CENTER_VERTICAL)
     g.Add(size)
     g.Add(wx.StaticText(dlg, label="Shrink crowded refs down to, mm (blank = never)"), 0, wx.ALIGN_CENTER_VERTICAL)
     g.Add(mins)
+    large = wx.TextCtrl(dlg, value="" if _last.large_size is None else str(_last.large_size))
+    g.Add(wx.StaticText(dlg, label="Panel parts' text height, mm (jacks, pots, sliders; blank = same)"), 0, wx.ALIGN_CENTER_VERTICAL)
+    g.Add(large)
     s.Add(g, 0, wx.LEFT | wx.RIGHT | wx.BOTTOM, 8)
     only = wx.CheckBox(dlg, label="Only move refs that overlap something (leave clean ones where they are)")
     only.SetValue(_last.only_fix)
@@ -112,7 +116,7 @@ def _ask(parent, n_selected):
         _last.side = {0: None, 1: "F", 2: "B"}[side.GetSelection()]
         _last.under = UNDER_CHOICES[under.GetSelection()][0]
         try:
-            _last.size, _last.min_size = num(size), num(mins)
+            _last.size, _last.min_size, _last.large_size = num(size), num(mins), num(large)
         except ValueError:
             wx.MessageBox("Sizes must be numbers in mm (or blank).", "Silk Cleanup")
             ok = False
@@ -173,7 +177,7 @@ class SilkCleanupPlugin(pcbnew.ActionPlugin):
             placer = silk_cleanup.SilkCleanup(board, refs=selected or None, side=_last.side,
                                              keep_angle=_last.keep_angle, size=_last.size,
                                              min_size=_last.min_size, under=_last.under,
-                                             only_fix=_last.only_fix)
+                                             only_fix=_last.only_fix, large_size=_last.large_size)
             lines, bad = placer.run()
         finally:
             del busy
